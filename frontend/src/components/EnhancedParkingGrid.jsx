@@ -1,7 +1,7 @@
 import React from 'react';
 import EnhancedParkingSlot from './EnhancedParkingSlot';
 
-const EnhancedParkingGrid = ({ slots, onSlotClick, selectedSlot }) => {
+const EnhancedParkingGrid = ({ slots, onSlotClick, selectedSlot, readOnly = false }) => {
   const occupiedSlots = slots.filter(slot => slot.status === 'occupied');
   const availableSlots = slots.filter(slot => slot.status === 'available');
 
@@ -15,6 +15,7 @@ const EnhancedParkingGrid = ({ slots, onSlotClick, selectedSlot }) => {
             slot={slot}
             onClick={onSlotClick}
             isSelected={selectedSlot?.slot_number === slot.slot_number}
+            readOnly={readOnly}
           />
         ))}
       </div>

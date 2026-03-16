@@ -3,6 +3,20 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import axios from 'axios';
 import './App.css';
 
+// Configure axios globally
+axios.defaults.headers.common['Content-Type'] = 'application/json';
+
+// Add error interceptor
+axios.interceptors.response.use(
+  response => response,
+  error => {
+    if (error.response?.status === 401) {
+      console.error('Unauthorized - token may be invalid');
+    }
+    return Promise.reject(error);
+  }
+);
+
 // Import UI components
 import { Button } from './components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from './components/ui/card';
@@ -38,23 +52,28 @@ const AuthProvider = ({ children }) => {
     const token = localStorage.getItem('token');
     const userType = localStorage.getItem('userType');
     const userId = localStorage.getItem('userId');
+    const residentId = localStorage.getItem('residentId');
     if (token && userType && userId) {
-      setUser({ token, userType, userId });
+      setUser({ token, userType, userId, residentId });
     }
     setLoading(false);
   }, []);
 
-  const login = (token, userType, userId) => {
+  const login = (token, userType, userId, residentId = null) => {
     localStorage.setItem('token', token);
     localStorage.setItem('userType', userType);
     localStorage.setItem('userId', userId);
-    setUser({ token, userType, userId });
+    if (residentId) {
+      localStorage.setItem('residentId', residentId);
+    }
+    setUser({ token, userType, userId, residentId });
   };
 
   const logout = () => {
     localStorage.removeItem('token');
     localStorage.removeItem('userType');
     localStorage.removeItem('userId');
+    localStorage.removeItem('residentId');
     setUser(null);
   };
 
@@ -114,11 +133,13 @@ const LoginPage = () => {
         resident_id,
         pin
       });
-      const { access_token, user_type, user_id } = response.data;
-      login(access_token, user_type, user_id);
+      const { access_token, user_type, user_id, resident_id: residentId } = response.data;
+      login(access_token, user_type, user_id, residentId);
       toast.success('Resident login successful!');
     } catch (error) {
-      toast.error('Invalid resident ID or PIN');
+      console.error('Resident login error:', error.response?.data || error.message);
+      const errorMessage = error.response?.data?.detail || error.response?.data?.message || 'Invalid resident ID or PIN';
+      toast.error(errorMessage);
     } finally {
       setLoading(false);
     }
@@ -313,6 +334,7 @@ const LoginPage = () => {
               <div className="mt-6 text-sm text-gray-500 text-center">
                 <p>Demo Credentials:</p>
                 <p><strong>Admin:</strong> username: admin, password: admin123</p>
+                <p><strong>Resident:</strong> Resident ID: R001, PIN: 1212</p>
               </div>
             )}
           </CardContent>
@@ -567,18 +589,21 @@ const AdminDashboard = () => {
       fetchDashboardStats();
       fetchVehicles();
     } catch (error) {
-      toast.error('Failed to assign slot: ' + (error.response?.data?.detail || error.message));
+      toast.error('Failed to assign slot');
     }
   };
 
-  const handleUnassignSlot = async () => {
+  const handleReleaseVehicle = async () => {
     try {
+      // Release the vehicle from the slot (same as unassign but with different messaging)
       await axios.post(`${API}/parking-slots/${selectedSlot.slot_number}/unassign`, {}, axiosConfig);
-      toast.success(`Slot ${selectedSlot.slot_number} unassigned successfully!`);
+      toast.success(`Vehicle released from slot ${selectedSlot.slot_number} successfully!`);
+      setSelectedSlot(null);
       fetchParkingSlots();
       fetchDashboardStats();
+      fetchVehicles();
     } catch (error) {
-      toast.error('Failed to unassign slot');
+      toast.error('Failed to release vehicle');
     }
   };
 
@@ -1012,8 +1037,8 @@ const AdminDashboard = () => {
                 <p><strong>Assigned At:</strong> {new Date(selectedSlot.assigned_at).toLocaleString()}</p>
               </div>
               <div className="flex gap-3">
-                <Button variant="destructive" onClick={handleUnassignSlot} className="flex-1">
-                  Unassign Slot
+                <Button variant="destructive" onClick={handleReleaseVehicle} className="flex-1">
+                  Release Vehicle
                 </Button>
                 <Button variant="outline" onClick={() => setSelectedSlot(null)}>
                   Close
@@ -1029,10 +1054,16 @@ const AdminDashboard = () => {
 
 // Resident Dashboard Component
 const ResidentDashboard = () => {
+  const [resident, setResident] = useState(null);
   const [bills, setBills] = useState([]);
   const [payments, setPayments] = useState([]);
+  const [vehicles, setVehicles] = useState([]);
+  const [slots, setSlots] = useState([]);
+  const [allSlots, setAllSlots] = useState([]);
   const [selectedBill, setSelectedBill] = useState(null);
   const [showPaymentModal, setShowPaymentModal] = useState(false);
+  const [billingStats, setBillingStats] = useState(null);
+  const [activeResidentTab, setActiveResidentTab] = useState('billing');
   const { user, logout } = useAuth();
 
   const axiosConfig = {
@@ -1040,15 +1071,40 @@ const ResidentDashboard = () => {
   };
 
   useEffect(() => {
-    fetchBills();
-    fetchPayments();
+    fetchResidentData();
   }, []);
+
+  // Refresh bills when switching to the bills tab
+  useEffect(() => {
+    if (activeResidentTab === 'bills') {
+      fetchBills();
+    }
+  }, [activeResidentTab]);
+
+  const fetchResidentData = async () => {
+    try {
+      // Get current resident info using residentId
+      const residentResponse = await axios.get(`${API}/residents/${user.residentId}`, axiosConfig);
+      setResident(residentResponse.data);
+      
+      // Fetch resident-specific data
+      await fetchBills();
+      await fetchPayments();
+      await fetchVehicles();
+      await fetchParkingSlots();
+      calculateBillingStats();
+    } catch (error) {
+      console.error('Error loading resident data:', error);
+      toast.error('Failed to load resident data');
+    }
+  };
 
   const fetchBills = async () => {
     try {
-      const response = await axios.get(`${API}/bills`, axiosConfig);
+      const response = await axios.get(`${API}/bills/resident/${user.residentId}`, axiosConfig);
       setBills(response.data);
     } catch (error) {
+      console.error('Failed to fetch bills:', error);
       toast.error('Failed to fetch bills');
     }
   };
@@ -1056,10 +1112,66 @@ const ResidentDashboard = () => {
   const fetchPayments = async () => {
     try {
       const response = await axios.get(`${API}/payments`, axiosConfig);
-      setPayments(response.data);
+      // Filter to only this resident's payments
+      const residentPayments = response.data.filter(p => p.resident_id === user.residentId);
+      setPayments(residentPayments);
     } catch (error) {
+      console.error('Failed to fetch payments:', error);
       toast.error('Failed to fetch payments');
     }
+  };
+
+  const fetchVehicles = async () => {
+    try {
+      // Get vehicles for this resident using the dedicated endpoint
+      const response = await axios.get(`${API}/vehicles/resident/${user.residentId}`, axiosConfig);
+      setVehicles(response.data);
+    } catch (error) {
+      console.error('Could not fetch vehicles:', error);
+      // Vehicles endpoint requires proper permissions
+      console.log('Could not fetch vehicles');
+    }
+  };
+
+  const fetchParkingSlots = async () => {
+    try {
+      const response = await axios.get(`${API}/parking-slots`, axiosConfig);
+      // Store all slots for the parking grid view
+      setAllSlots(response.data);
+      // Filter to only this resident's assigned slots for the "My Parking" view
+      const residentSlots = response.data.filter(s => s.resident_id === user.residentId);
+      setSlots(residentSlots);
+    } catch (error) {
+      console.error('Failed to fetch parking slots:', error);
+      toast.error('Failed to fetch parking slots');
+    }
+  };
+
+  const calculateBillingStats = () => {
+    const totalPaid = payments.filter(p => p.status === 'success').reduce((sum, p) => sum + p.amount, 0);
+    const totalPending = bills.filter(b => b.status === 'pending').reduce((sum, b) => sum + b.total_amount, 0);
+    const totalOverdue = bills.filter(b => b.status === 'overdue').reduce((sum, b) => sum + b.total_amount, 0);
+    const paidBills = bills.filter(b => b.status === 'paid').length;
+    const pendingBills = bills.filter(b => b.status === 'pending').length;
+    
+    setBillingStats({
+      totalPaid,
+      totalPending,
+      totalOverdue,
+      totalBills: bills.length,
+      paidBills,
+      pendingBills,
+      totalPayments: payments.length
+    });
+  };
+
+  useEffect(() => {
+    calculateBillingStats();
+  }, [bills, payments]);
+
+  const handlePaymentClick = (bill) => {
+    setSelectedBill(bill);
+    setShowPaymentModal(true);
   };
 
   const getPaymentStatusBadge = (status) => {
@@ -1077,16 +1189,31 @@ const ResidentDashboard = () => {
     );
   };
 
+  if (!resident) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <div className="text-center">
+          <div className="w-8 h-8 border-4 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
+          <p>Loading resident dashboard...</p>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-gray-50">
+      {/* Header */}
       <header className="bg-white shadow-sm border-b">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex justify-between items-center h-16">
             <div className="flex items-center gap-3">
-              <div className="w-8 h-8 bg-gradient-to-r from-blue-600 to-indigo-600 rounded-lg flex items-center justify-center">
+              <div className="w-8 h-8 bg-gradient-to-r from-green-600 to-teal-600 rounded-lg flex items-center justify-center">
                 <Car className="w-5 h-5 text-white" />
               </div>
-              <h1 className="text-xl font-bold text-gray-900">ParkMate Resident</h1>
+              <div>
+                <h1 className="text-xl font-bold text-gray-900">ParkMate Resident</h1>
+                <p className="text-sm text-gray-600">Welcome, {resident.name}</p>
+              </div>
             </div>
             
             <Button variant="outline" onClick={logout} className="flex items-center gap-2">
@@ -1097,90 +1224,453 @@ const ResidentDashboard = () => {
         </div>
       </header>
 
-      <div className="max-w-4xl mx-auto px-4 py-8">
-        <Tabs defaultValue="bills" className="space-y-6">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        {/* Billing Overview Stats */}
+        <div className="mb-8">
+          <h2 className="text-2xl font-bold text-gray-900 mb-4 flex items-center gap-2">
+            <CreditCard className="w-6 h-6 text-blue-600" />
+            Billing Overview
+          </h2>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <Card>
+              <CardContent className="p-6">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm text-gray-600">Total Paid</p>
+                    <p className="text-2xl font-bold text-green-600">₹{billingStats?.totalPaid || 0}</p>
+                  </div>
+                  <CheckCircle className="w-8 h-8 text-green-600" />
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardContent className="p-6">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm text-gray-600">Pending Amount</p>
+                    <p className="text-2xl font-bold text-yellow-600">₹{billingStats?.totalPending || 0}</p>
+                  </div>
+                  <Clock className="w-8 h-8 text-yellow-600" />
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardContent className="p-6">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm text-gray-600">Overdue Amount</p>
+                    <p className="text-2xl font-bold text-red-600">₹{billingStats?.totalOverdue || 0}</p>
+                  </div>
+                  <XCircle className="w-8 h-8 text-red-600" />
+                </div>
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardContent className="p-6">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm text-gray-600">Total Bills</p>
+                    <p className="text-2xl font-bold text-blue-600">{billingStats?.totalBills || 0}</p>
+                  </div>
+                  <Receipt className="w-8 h-8 text-blue-600" />
+                </div>
+              </CardContent>
+            </Card>
+          </div>
+        </div>
+
+        {/* Main Content */}
+        <Tabs value={activeResidentTab} onValueChange={setActiveResidentTab} className="space-y-6">
           <TabsList>
-            <TabsTrigger value="bills">My Bills</TabsTrigger>
-            <TabsTrigger value="payments">Payment History</TabsTrigger>
+            <TabsTrigger value="billing">
+              <CreditCard className="w-4 h-4 mr-2" />
+              Billing & Payments
+            </TabsTrigger>
+            <TabsTrigger value="bills">
+              <Receipt className="w-4 h-4 mr-2" />
+              Detailed Bills
+            </TabsTrigger>
+            <TabsTrigger value="payments">
+              <IndianRupee className="w-4 h-4 mr-2" />
+              Payment History
+            </TabsTrigger>
+            <TabsTrigger value="parking">
+              <MapPin className="w-4 h-4 mr-2" />
+              My Parking
+            </TabsTrigger>
+            <TabsTrigger value="parking-grid">
+              <BarChart3 className="w-4 h-4 mr-2" />
+              Parking Grid
+            </TabsTrigger>
+            <TabsTrigger value="profile">
+              <User className="w-4 h-4 mr-2" />
+              Profile
+            </TabsTrigger>
           </TabsList>
 
+          {/* Billing & Payments Summary */}
+          <TabsContent value="billing">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Recent Bills */}
+              <Card>
+                <CardHeader>
+                  <CardTitle>Recent Bills</CardTitle>
+                  <CardDescription>Your latest parking bills</CardDescription>
+                </CardHeader>
+                <CardContent>
+                  {bills.length === 0 ? (
+                    <div className="text-center py-8 text-gray-500">
+                      <Receipt className="w-12 h-12 mx-auto mb-4 opacity-50" />
+                      <p>No bills found</p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {bills.slice(0, 5).map((bill) => (
+                        <div key={bill.id} className="flex items-center justify-between p-3 border rounded-lg hover:bg-gray-50">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <h4 className="font-semibold text-sm">#{bill.bill_number}</h4>
+                              {getPaymentStatusBadge(bill.status)}
+                            </div>
+                            <p className="text-xs text-gray-600">{bill.month} • Due: {new Date(bill.due_date).toLocaleDateString()}</p>
+                          </div>
+                          <div className="text-right">
+                            <p className="font-bold">₹{bill.total_amount}</p>
+                            {bill.status === 'pending' && (
+                              <Button size="sm" onClick={() => handlePaymentClick(bill)} className="mt-1">
+                                Pay
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                      {bills.length > 5 && (
+                        <Button variant="outline" className="w-full" onClick={() => document.querySelector('[value="bills"]').click()}>
+                          View All Bills
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+
+              {/* Recent Payments */}
+              <Card>
+                <CardHeader>
+                  <CardTitle>Recent Payments</CardTitle>
+                  <CardDescription>Your latest payment transactions</CardDescription>
+                </CardHeader>
+                <CardContent>
+                  {payments.length === 0 ? (
+                    <div className="text-center py-8 text-gray-500">
+                      <IndianRupee className="w-12 h-12 mx-auto mb-4 opacity-50" />
+                      <p>No payments found</p>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {payments.slice(0, 5).map((payment) => (
+                        <div key={payment.id} className="flex items-center justify-between p-3 border rounded-lg">
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <h4 className="font-semibold text-sm">#{payment.payment_id}</h4>
+                              <Badge className={payment.status === 'success' ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}>
+                                {payment.status === 'success' ? 'Success' : 'Failed'}
+                              </Badge>
+                            </div>
+                            <p className="text-xs text-gray-600">{payment.payment_mode?.toUpperCase()} • {new Date(payment.payment_date).toLocaleDateString()}</p>
+                          </div>
+                          <div className="text-right">
+                            <p className="font-bold text-green-600">₹{payment.amount}</p>
+                          </div>
+                        </div>
+                      ))}
+                      {payments.length > 5 && (
+                        <Button variant="outline" className="w-full" onClick={() => document.querySelector('[value="payments"]').click()}>
+                          View All Payments
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            </div>
+          </TabsContent>
+
+          {/* Detailed Bills */}
           <TabsContent value="bills">
             <Card>
               <CardHeader>
-                <CardTitle>My Bills</CardTitle>
-                <CardDescription>View and pay your parking bills</CardDescription>
+                <CardTitle>All Bills</CardTitle>
+                <CardDescription>Complete list of your parking bills with detailed breakdown and QR codes</CardDescription>
               </CardHeader>
               <CardContent>
-                <div className="space-y-4">
-                  {bills.map((bill) => (
-                    <div key={bill.id} className="flex items-center justify-between p-4 border rounded-lg">
-                      <div>
-                        <h3 className="font-semibold">Bill #{bill.bill_number}</h3>
-                        <p className="text-sm text-gray-600">
-                          Month: {bill.month} • Amount: ₹{bill.total_amount}
-                        </p>
-                        <p className="text-sm text-gray-600">
-                          Due Date: {new Date(bill.due_date).toLocaleDateString()}
-                        </p>
+                {bills.length === 0 ? (
+                  <div className="text-center py-8 text-gray-500">
+                    <Receipt className="w-12 h-12 mx-auto mb-4 opacity-50" />
+                    <p>No bills found</p>
+                  </div>
+                ) : (
+                  <div className="space-y-6">
+                    {bills.map((bill) => (
+                      <div key={bill.id} className="border rounded-lg p-6 hover:bg-gray-50 bg-white shadow-sm">
+                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                          {/* Left: Bill Details */}
+                          <div className="lg:col-span-2">
+                            <div className="flex items-center justify-between mb-4">
+                              <div className="flex items-center gap-3">
+                                <h3 className="font-semibold text-lg">Bill #{bill.bill_number}</h3>
+                                {getPaymentStatusBadge(bill.status)}
+                              </div>
+                              <div className="text-right">
+                                <p className="text-3xl font-bold text-blue-600">₹{bill.total_amount}</p>
+                                <p className="text-xs text-gray-500 mt-1">Total Amount</p>
+                              </div>
+                            </div>
+                            
+                            {/* Bill Period and Dates */}
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4 p-3 bg-gray-50 rounded-lg text-sm">
+                              <div>
+                                <p className="text-gray-600 font-medium">Billing Period</p>
+                                <p className="font-semibold">{bill.month}</p>
+                              </div>
+                              <div>
+                                <p className="text-gray-600 font-medium">Due Date</p>
+                                <p className="font-semibold">{new Date(bill.due_date).toLocaleDateString()}</p>
+                              </div>
+                              <div>
+                                <p className="text-gray-600 font-medium">Created On</p>
+                                <p className="font-semibold">{new Date(bill.created_at).toLocaleDateString()}</p>
+                              </div>
+                            </div>
+
+                            {/* Parking and Vehicle Info */}
+                            {(bill.parking_type || bill.vehicle_type) && (
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4 p-3 bg-blue-50 rounded-lg text-sm">
+                                {bill.parking_type && (
+                                  <div>
+                                    <p className="text-blue-600 font-medium">Parking Type</p>
+                                    <p className="font-semibold capitalize">{bill.parking_type} Pass</p>
+                                  </div>
+                                )}
+                                {bill.vehicle_type && (
+                                  <div>
+                                    <p className="text-blue-600 font-medium">Vehicle Type</p>
+                                    <p className="font-semibold capitalize">{bill.vehicle_type}</p>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Amount Breakdown */}
+                            <div className="space-y-2 p-3 bg-gray-50 rounded-lg text-sm">
+                              <div className="flex justify-between items-center">
+                                <span className="text-gray-600">Base Amount ({bill.parking_type || 'Monthly'}):</span>
+                                <span className="font-medium">₹{bill.amount}</span>
+                              </div>
+                              <div className="flex justify-between items-center">
+                                <span className="text-gray-600">Service Tax (5%):</span>
+                                <span className="font-medium">₹{bill.service_tax}</span>
+                              </div>
+                              {bill.late_fees > 0 && (
+                                <div className="flex justify-between items-center text-red-600">
+                                  <span>Late Fees:</span>
+                                  <span className="font-medium">₹{bill.late_fees}</span>
+                                </div>
+                              )}
+                              <div className="flex justify-between items-center font-bold text-base mt-2 pt-2 border-t">
+                                <span>Total Amount:</span>
+                                <span className="text-blue-600">₹{bill.total_amount + (bill.late_fees || 0)}</span>
+                              </div>
+                            </div>
+
+                            {/* Action Button */}
+                            {bill.status === 'pending' && (
+                              <Button onClick={() => handlePaymentClick(bill)} className="w-full mt-4">
+                                <IndianRupee className="w-4 h-4 mr-2" />
+                                Pay Now
+                              </Button>
+                            )}
+                          </div>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-3">
-                        {getPaymentStatusBadge(bill.status)}
-                        {bill.status === 'pending' && (
-                          <Button 
-                            size="sm" 
-                            onClick={() => {
-                              setSelectedBill(bill);
-                              setShowPaymentModal(true);
-                            }}
-                          >
-                            Pay Now
-                          </Button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                  {bills.length === 0 && (
-                    <p className="text-center text-gray-500 py-8">No bills found</p>
-                  )}
-                </div>
+                    ))}
+                  </div>
+                )}
               </CardContent>
             </Card>
           </TabsContent>
 
+          {/* Payment History */}
           <TabsContent value="payments">
             <Card>
               <CardHeader>
-                <CardTitle>Payment History</CardTitle>
-                <CardDescription>Your payment transactions</CardDescription>
+                <CardTitle>Complete Payment History</CardTitle>
+                <CardDescription>All your payment transactions with detailed information</CardDescription>
               </CardHeader>
               <CardContent>
-                <div className="space-y-4">
-                  {payments.map((payment) => (
-                    <div key={payment.id} className="flex items-center justify-between p-4 border rounded-lg">
-                      <div>
-                        <h3 className="font-semibold">Payment #{payment.payment_id}</h3>
-                        <p className="text-sm text-gray-600">
-                          Amount: ₹{payment.amount} • Mode: {payment.payment_mode}
-                        </p>
-                        <p className="text-sm text-gray-600">
-                          Date: {new Date(payment.payment_date).toLocaleDateString()}
-                        </p>
+                {payments.length === 0 ? (
+                  <div className="text-center py-8 text-gray-500">
+                    <IndianRupee className="w-12 h-12 mx-auto mb-4 opacity-50" />
+                    <p>No payments found</p>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {payments.map((payment) => (
+                      <div key={payment.id} className="border rounded-lg p-4">
+                        <div className="flex items-center justify-between mb-3">
+                          <div className="flex items-center gap-3">
+                            <h3 className="font-semibold text-lg">Payment #{payment.payment_id}</h3>
+                            <Badge className={payment.status === 'success' ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}>
+                              {payment.status === 'success' ? 'Success' : 'Failed'}
+                            </Badge>
+                          </div>
+                          <div className="text-right">
+                            <p className="text-2xl font-bold text-green-600">₹{payment.amount}</p>
+                          </div>
+                        </div>
+                        
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+                          <div>
+                            <p className="text-gray-600">Payment Mode</p>
+                            <p className="font-medium">{payment.payment_mode?.toUpperCase()}</p>
+                          </div>
+                          <div>
+                            <p className="text-gray-600">Transaction ID</p>
+                            <p className="font-medium">{payment.transaction_id}</p>
+                          </div>
+                          <div>
+                            <p className="text-gray-600">Payment Date</p>
+                            <p className="font-medium">{new Date(payment.payment_date).toLocaleString()}</p>
+                          </div>
+                          <div>
+                            <p className="text-gray-600">Bill ID</p>
+                            <p className="font-medium">#{payment.bill_id}</p>
+                          </div>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
-                        {payment.status === 'success' ? (
-                          <CheckCircle className="w-5 h-5 text-green-600" />
-                        ) : (
-                          <XCircle className="w-5 h-5 text-red-600" />
+                    ))}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* Parking Tab */}
+          <TabsContent value="parking">
+            <Card>
+              <CardHeader>
+                <CardTitle>My Parking Slots</CardTitle>
+                <CardDescription>Your assigned parking slots and vehicles</CardDescription>
+              </CardHeader>
+              <CardContent>
+                {slots.length === 0 ? (
+                  <div className="text-center py-8 text-gray-500">
+                    <MapPin className="w-12 h-12 mx-auto mb-4 opacity-50" />
+                    <p>No parking slots assigned</p>
+                    <p className="text-sm mt-2">Contact admin to get a parking slot assigned</p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {slots.map((slot) => (
+                      <div key={slot.id} className="p-4 border rounded-lg bg-white">
+                        <div className="flex items-center justify-between mb-3">
+                          <h3 className="font-bold text-lg">Slot #{slot.slot_number}</h3>
+                          <Badge className={slot.status === 'occupied' ? 'bg-green-100 text-green-800' : 'bg-blue-100 text-blue-800'}>
+                            {slot.status === 'occupied' ? 'Assigned' : slot.status}
+                          </Badge>
+                        </div>
+                        {slot.vehicle_name && (
+                          <div className="space-y-2">
+                            <p className="text-sm text-gray-600">
+                              <span className="font-medium">Vehicle:</span> {slot.vehicle_name}
+                            </p>
+                            {slot.license_plate && (
+                              <p className="text-sm text-gray-600">
+                                <span className="font-medium">Plate:</span> {slot.license_plate}
+                              </p>
+                            )}
+                            {slot.vehicle_type && (
+                              <p className="text-sm text-gray-600">
+                                <span className="font-medium">Type:</span> {slot.vehicle_type}
+                              </p>
+                            )}
+                            <p className="text-sm text-gray-600">
+                              <span className="font-medium">Parking:</span> {slot.parking_type}
+                            </p>
+                            <p className="text-sm text-gray-500">
+                              Assigned: {new Date(slot.assigned_at).toLocaleDateString()}
+                            </p>
+                          </div>
                         )}
-                        <Badge variant={payment.status === 'success' ? 'default' : 'destructive'}>
-                          {payment.status}
-                        </Badge>
                       </div>
+                    ))}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* Parking Grid Tab */}
+          <TabsContent value="parking-grid">
+            <Card>
+              <CardHeader>
+                <CardTitle>Parking Lot Overview</CardTitle>
+                <CardDescription>
+                  View all parking slots and their current status
+                </CardDescription>
+              </CardHeader>
+              <CardContent>
+                <EnhancedParkingGrid 
+                  slots={allSlots} 
+                  onSlotClick={() => {}}
+                  readOnly={true}
+                />
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          {/* Profile Tab */}
+          <TabsContent value="profile">
+            <Card>
+              <CardHeader>
+                <CardTitle>My Profile</CardTitle>
+                <CardDescription>Your resident information</CardDescription>
+              </CardHeader>
+              <CardContent>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                  <div className="space-y-4">
+                    <div>
+                      <Label className="text-gray-500">Resident ID</Label>
+                      <p className="text-lg font-medium">{resident.resident_id}</p>
                     </div>
-                  ))}
-                  {payments.length === 0 && (
-                    <p className="text-center text-gray-500 py-8">No payments found</p>
-                  )}
+                    <div>
+                      <Label className="text-gray-500">Full Name</Label>
+                      <p className="text-lg font-medium">{resident.name}</p>
+                    </div>
+                    <div>
+                      <Label className="text-gray-500">Email</Label>
+                      <p className="text-lg font-medium">{resident.email}</p>
+                    </div>
+                  </div>
+                  <div className="space-y-4">
+                    <div>
+                      <Label className="text-gray-500">Contact</Label>
+                      <p className="text-lg font-medium">{resident.contact}</p>
+                    </div>
+                    <div>
+                      <Label className="text-gray-500">Floor / Door</Label>
+                      <p className="text-lg font-medium">Floor {resident.floor_no}, Door {resident.door_no}</p>
+                    </div>
+                    <div>
+                      <Label className="text-gray-500">Status</Label>
+                      <Badge className={resident.status === 'Current' ? 'bg-green-100 text-green-800' : 'bg-gray-100 text-gray-800'}>
+                        {resident.status}
+                      </Badge>
+                    </div>
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -1199,6 +1689,7 @@ const ResidentDashboard = () => {
         onPaymentSuccess={() => {
           fetchBills();
           fetchPayments();
+          calculateBillingStats();
         }}
       />
     </div>

@@ -20,10 +20,37 @@ const ACCESS_TOKEN_EXPIRE_MINUTES = 1440; // 24 hours
 
 // Middleware
 app.use(express.json());
-app.use(cors({
-    origin: process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(',') : '*',
-    credentials: true
-}));
+
+// Configure CORS
+const corsOrigins = process.env.CORS_ORIGINS 
+    ? process.env.CORS_ORIGINS.split(',').map(origin => origin.trim())
+    : [
+        'http://localhost:3000', 'http://localhost:3001', 'http://localhost:3002', 'http://localhost:3003',
+        'http://127.0.0.1:3000', 'http://127.0.0.1:3001', 'http://127.0.0.1:3002', 'http://127.0.0.1:3003',
+        'http://localhost:8000', 'http://127.0.0.1:8000'
+      ];
+
+const corsOptions = {
+    origin: function (origin, callback) {
+        const isDevelopment = process.env.NODE_ENV === 'development';
+        // Allow requests with no origin (like mobile apps or Postman)
+        if (!origin) return callback(null, true);
+        
+        if (isDevelopment || corsOrigins.includes(origin)) {
+            callback(null, true);
+        } else {
+            console.warn(`CORS blocked origin: ${origin}`);
+            callback(new Error('CORS policy violation'));
+        }
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+    optionsSuccessStatus: 200,
+    maxAge: 86400
+};
+
+app.use(cors(corsOptions));
 
 // Enums
 const PaymentStatus = {
@@ -57,9 +84,77 @@ const generateResidentId = () => {
     return `R${Math.floor(Math.random() * 900000) + 100000}`;
 };
 
-const generateBillNumber = () => {
-    return `BILL${Math.floor(Math.random() * 900000) + 100000}`;
+// Billing pricing structure
+const BILLING_RATES = {
+    monthly: {
+        'two-wheeler': 500,
+        'car': 2500,
+        'suv': 2500,
+        'commercial': 4000
+    },
+    daily: {
+        'two-wheeler': 50,
+        'car': 150,
+        'suv': 150,
+        'commercial': 250
+    },
+    hourly: {
+        'two-wheeler': 10,
+        'car': 30,
+        'suv': 30,
+        'commercial': 50
+    }
 };
+
+const SERVICE_TAX_RATE = 0.05; // 5%
+const LATE_FEE_PER_DAY = 200;
+const MINIMUM_BILLING = 100; // Minimum billing if slot is assigned
+
+const calculateBillingAmount = (parkingType, vehicleType, startDate, endDate = null) => {
+    const end = endDate ? new Date(endDate) : new Date();
+    const start = new Date(startDate);
+    
+    let baseAmount = 0;
+    
+    if (parkingType === 'monthly') {
+        baseAmount = BILLING_RATES.monthly[vehicleType] || BILLING_RATES.monthly['car'];
+    } else if (parkingType === 'daily') {
+        const days = Math.ceil((end - start) / (1000 * 60 * 60 * 24));
+        baseAmount = (BILLING_RATES.daily[vehicleType] || BILLING_RATES.daily['car']) * Math.max(days, 1);
+    } else if (parkingType === 'hourly') {
+        const hours = Math.ceil((end - start) / (1000 * 60 * 60));
+        baseAmount = (BILLING_RATES.hourly[vehicleType] || BILLING_RATES.hourly['car']) * Math.max(hours, 1);
+    }
+    
+    const serviceTax = Math.round(baseAmount * SERVICE_TAX_RATE);
+    const totalAmount = baseAmount + serviceTax;
+    
+    return { baseAmount, serviceTax, totalAmount };
+};
+
+const calculateLateFees = (dueDate) => {
+    const now = new Date();
+    if (now > new Date(dueDate)) {
+        const daysOverdue = Math.floor((now - new Date(dueDate)) / (1000 * 60 * 60 * 24));
+        return daysOverdue * LATE_FEE_PER_DAY;
+    }
+    return 0;
+};
+
+const applyMinimumBilling = (baseAmount, serviceTax, isSlotAssigned) => {
+    const currentTotal = baseAmount + serviceTax;
+    
+    if (isSlotAssigned && currentTotal < MINIMUM_BILLING) {
+        // Apply minimum billing for assigned slots
+        const minimumBase = MINIMUM_BILLING;
+        const minimumTax = Math.round(minimumBase * SERVICE_TAX_RATE);
+        return { baseAmount: minimumBase, serviceTax: minimumTax, totalAmount: minimumBase + minimumTax };
+    }
+    
+    return { baseAmount, serviceTax, totalAmount: currentTotal };
+};
+
+
 
 const generatePaymentId = () => {
     return `PAY${Math.floor(Math.random() * 900000) + 100000}`;
@@ -71,6 +166,10 @@ const generateReceiptNumber = () => {
 
 const generateTransactionId = () => {
     return `TXN${Math.floor(Math.random() * 9000000000) + 1000000000}`;
+};
+
+const generateBillNumber = () => {
+    return `BL${Math.floor(Math.random() * 900000) + 100000}`;
 };
 
 // Middleware for authentication
@@ -183,7 +282,20 @@ app.post('/api/auth/resident/login', async (req, res) => {
         const { resident_id, pin } = req.body;
         
         const resident = await db.collection('residents').findOne({ resident_id });
-        if (!resident || resident.pin !== pin) {
+        if (!resident) {
+            return res.status(401).json({ detail: 'Invalid resident ID or PIN' });
+        }
+
+        // Support both hashed PIN (new) and plain text PIN (old, for backward compatibility during migration)
+        let pinValid = false;
+        if (resident.pin_hash) {
+            pinValid = await verifyPassword(pin, resident.pin_hash);
+        } else if (resident.pin) {
+            // Backward compatibility: if pin_hash doesn't exist, check plain text pin
+            pinValid = resident.pin === pin;
+        }
+
+        if (!pinValid) {
             return res.status(401).json({ detail: 'Invalid resident ID or PIN' });
         }
 
@@ -193,16 +305,19 @@ app.post('/api/auth/resident/login', async (req, res) => {
 
         const accessToken = createAccessToken({
             sub: resident.id,
-            user_type: 'resident'
+            user_type: 'resident',
+            resident_id: resident.resident_id
         });
 
         res.json({
             access_token: accessToken,
             token_type: 'bearer',
             user_type: 'resident',
-            user_id: resident.id
+            user_id: resident.id,
+            resident_id: resident.resident_id
         });
     } catch (error) {
+        console.error('Resident login error:', error);
         res.status(500).json({ detail: 'Internal server error' });
     }
 });
@@ -228,6 +343,9 @@ app.post('/api/auth/resident/signup', async (req, res) => {
             return res.status(400).json({ detail: 'Aadhar already registered' });
         }
 
+        // Hash the PIN
+        const pin_hash = await hashPassword(pin);
+
         const resident = {
             id: uuidv4(),
             resident_id,
@@ -237,7 +355,7 @@ app.post('/api/auth/resident/signup', async (req, res) => {
             contact,
             email,
             aadhar,
-            pin,
+            pin_hash,
             status: 'Current',
             approval_status: 'approved',
             created_at: new Date()
@@ -266,6 +384,9 @@ app.post('/api/residents', authenticateToken, requireAdmin, async (req, res) => 
             return res.status(400).json({ detail: 'Resident ID already exists' });
         }
 
+        // Hash the PIN
+        const pin_hash = await hashPassword(pin);
+
         const resident = {
             id: uuidv4(),
             resident_id,
@@ -275,7 +396,7 @@ app.post('/api/residents', authenticateToken, requireAdmin, async (req, res) => 
             contact,
             email,
             aadhar,
-            pin,
+            pin_hash,
             status: 'Current',
             approval_status: 'approved',
             created_at: new Date()
@@ -290,7 +411,7 @@ app.post('/api/residents', authenticateToken, requireAdmin, async (req, res) => 
 
 app.get('/api/residents', authenticateToken, requireAdmin, async (req, res) => {
     try {
-        const residents = await db.collection('residents').find().toArray();
+        const residents = await db.collection('residents').find().project({ pin_hash: 0 }).toArray();
         res.json(residents);
     } catch (error) {
         res.status(500).json({ detail: 'Internal server error' });
@@ -299,9 +420,10 @@ app.get('/api/residents', authenticateToken, requireAdmin, async (req, res) => {
 
 app.get('/api/residents/:resident_id', authenticateToken, async (req, res) => {
     try {
-        const resident = await db.collection('residents').findOne({ 
-            resident_id: req.params.resident_id 
-        });
+        const resident = await db.collection('residents').findOne(
+            { resident_id: req.params.resident_id },
+            { projection: { pin_hash: 0 } }
+        );
         if (!resident) {
             return res.status(404).json({ detail: 'Resident not found' });
         }
@@ -392,6 +514,17 @@ app.post('/api/parking-slots/assign', authenticateToken, requireAdmin, async (re
             return res.status(404).json({ detail: 'Vehicle not found' });
         }
 
+        // Check if vehicle is already assigned to another slot (prevent duplicate allocation)
+        const vehicleAlreadyAssigned = await db.collection('parking_slots').findOne({
+            vehicle_id: vehicle_id,
+            status: 'occupied'
+        });
+        if (vehicleAlreadyAssigned) {
+            return res.status(400).json({ 
+                detail: `Vehicle is already assigned to slot ${vehicleAlreadyAssigned.slot_number}. Please unassign it first.` 
+            });
+        }
+
         // Update slot with vehicle details
         await db.collection('parking_slots').updateOne(
             { slot_number },
@@ -424,6 +557,52 @@ app.post('/api/parking-slots/:slot_number/unassign', authenticateToken, requireA
             return res.status(404).json({ detail: 'Parking slot not found' });
         }
 
+        // Only generate bill if vehicle is currently assigned
+        if (slot.resident_id && slot.assigned_at) {
+            const assignedAt = new Date(slot.assigned_at);
+            const releasedAt = new Date();
+            
+            const parkingType = slot.parking_type || 'hourly';
+            const vehicleType = slot.vehicle_type || 'car';
+            
+            // Calculate actual duration and billing
+            let { baseAmount, serviceTax, totalAmount } = calculateBillingAmount(
+                parkingType,
+                vehicleType,
+                assignedAt,
+                releasedAt
+            );
+            
+            // Apply minimum billing for any released slot
+            const billingResult = applyMinimumBilling(baseAmount, serviceTax, true);
+            baseAmount = billingResult.baseAmount;
+            serviceTax = billingResult.serviceTax;
+            totalAmount = billingResult.totalAmount;
+            
+            // Generate bill for this parking session
+            const dueDate = new Date();
+            dueDate.setDate(dueDate.getDate() + 3); // 3 days to pay
+            
+            const bill = {
+                id: uuidv4(),
+                bill_number: generateBillNumber(),
+                resident_id: slot.resident_id,
+                month: `${releasedAt.getFullYear()}-${String(releasedAt.getMonth() + 1).padStart(2, '0')}`,
+                parking_type: parkingType,
+                vehicle_type: vehicleType,
+                amount: baseAmount,
+                service_tax: serviceTax,
+                total_amount: totalAmount,
+                late_fees: 0,
+                due_date: dueDate,
+                status: PaymentStatus.PENDING,
+                created_at: new Date(),
+                notes: `Parking session: ${assignedAt.toLocaleString()} - ${releasedAt.toLocaleString()}`
+            };
+            
+            await db.collection('bills').insertOne(bill);
+        }
+
         await db.collection('parking_slots').updateOne(
             { slot_number },
             {
@@ -437,8 +616,9 @@ app.post('/api/parking-slots/:slot_number/unassign', authenticateToken, requireA
             }
         );
 
-        res.json({ message: `Slot ${slot_number} unassigned successfully` });
+        res.json({ message: `Slot ${slot_number} unassigned successfully. Bill generated if applicable.` });
     } catch (error) {
+        console.error('Error unassigning slot:', error);
         res.status(500).json({ detail: 'Internal server error' });
     }
 });
@@ -446,13 +626,31 @@ app.post('/api/parking-slots/:slot_number/unassign', authenticateToken, requireA
 // Billing and Payment Routes
 app.post('/api/bills', authenticateToken, requireAdmin, async (req, res) => {
     try {
-        const { resident_id, month, amount, service_tax = 0 } = req.body;
+        const { resident_id, month, parking_type = 'monthly', vehicle_type = 'car' } = req.body;
 
         // Check if resident exists
         const resident = await db.collection('residents').findOne({ resident_id });
         if (!resident) {
             return res.status(404).json({ detail: 'Resident not found' });
         }
+
+        // Get resident's assigned parking slot to get actual parking info
+        const parkingSlot = await db.collection('parking_slots').findOne({ resident_id });
+        const isSlotAssigned = parkingSlot !== null;
+        
+        // Calculate billing amount based on parking type and vehicle
+        let { baseAmount, serviceTax, totalAmount } = calculateBillingAmount(
+            parking_type,
+            vehicle_type,
+            parkingSlot?.assigned_at || new Date(),
+            parkingSlot?.status === 'occupied' ? null : new Date()
+        );
+
+        // Apply minimum billing if slot is assigned
+        const billingResult = applyMinimumBilling(baseAmount, serviceTax, isSlotAssigned);
+        baseAmount = billingResult.baseAmount;
+        serviceTax = billingResult.serviceTax;
+        totalAmount = billingResult.totalAmount;
 
         // Check if bill already exists for this month
         const existingBill = await db.collection('bills').findOne({
@@ -463,7 +661,6 @@ app.post('/api/bills', authenticateToken, requireAdmin, async (req, res) => {
             return res.status(400).json({ detail: 'Bill already exists for this month' });
         }
 
-        const totalAmount = amount + service_tax;
         const dueDate = new Date();
         dueDate.setDate(dueDate.getDate() + 30);
 
@@ -472,9 +669,12 @@ app.post('/api/bills', authenticateToken, requireAdmin, async (req, res) => {
             bill_number: generateBillNumber(),
             resident_id,
             month,
-            amount,
-            service_tax,
+            parking_type,
+            vehicle_type,
+            amount: baseAmount,
+            service_tax: serviceTax,
             total_amount: totalAmount,
+            late_fees: 0,
             due_date: dueDate,
             status: PaymentStatus.PENDING,
             created_at: new Date()
@@ -483,6 +683,7 @@ app.post('/api/bills', authenticateToken, requireAdmin, async (req, res) => {
         await db.collection('bills').insertOne(bill);
         res.json(bill);
     } catch (error) {
+        console.error('Error creating bill:', error);
         res.status(500).json({ detail: 'Internal server error' });
     }
 });
@@ -665,12 +866,14 @@ app.post('/api/bills/generate-monthly', authenticateToken, requireAdmin, async (
         const currentDate = new Date();
         const current_month = `${currentDate.getFullYear()}-${String(currentDate.getMonth() + 1).padStart(2, '0')}`;
 
-        // Get all current residents
+        // Get all current residents WITH their parking assignment
         const residents = await db.collection('residents')
             .find({ status: 'Current' })
             .toArray();
 
         let bills_created = 0;
+        let bills_data = [];
+        
         for (const resident of residents) {
             // Check if bill already exists for this month
             const existingBill = await db.collection('bills').findOne({
@@ -679,10 +882,27 @@ app.post('/api/bills/generate-monthly', authenticateToken, requireAdmin, async (
             });
 
             if (!existingBill) {
-                // Create bill (basic amount: 2000, service tax: 200)
-                const base_amount = 2000.0;
-                const service_tax = 200.0;
-                const total_amount = base_amount + service_tax;
+                // Get resident's parking slot info
+                const parkingSlot = await db.collection('parking_slots')
+                    .findOne({ resident_id: resident.resident_id });
+                const isSlotAssigned = parkingSlot !== null;
+                
+                // Determine vehicle type from parking slot or default to 'car'
+                const vehicleType = parkingSlot?.vehicle_type || 'car';
+                const parkingType = parkingSlot?.parking_type || 'monthly';
+                
+                // Calculate amount based on vehicle type and parking type
+                let { baseAmount, serviceTax, totalAmount } = calculateBillingAmount(
+                    parkingType,
+                    vehicleType,
+                    parkingSlot?.assigned_at || new Date()
+                );
+
+                // Apply minimum billing if slot is assigned
+                const billingResult = applyMinimumBilling(baseAmount, serviceTax, isSlotAssigned);
+                baseAmount = billingResult.baseAmount;
+                serviceTax = billingResult.serviceTax;
+                totalAmount = billingResult.totalAmount;
 
                 const dueDate = new Date();
                 dueDate.setDate(dueDate.getDate() + 30);
@@ -691,16 +911,21 @@ app.post('/api/bills/generate-monthly', authenticateToken, requireAdmin, async (
                     id: uuidv4(),
                     bill_number: generateBillNumber(),
                     resident_id: resident.resident_id,
+                    resident_name: resident.name,
                     month: current_month,
-                    amount: base_amount,
-                    service_tax,
-                    total_amount,
+                    parking_type: parkingType,
+                    vehicle_type: vehicleType,
+                    amount: baseAmount,
+                    service_tax: serviceTax,
+                    total_amount: totalAmount,
+                    late_fees: 0,
                     due_date: dueDate,
                     status: PaymentStatus.PENDING,
                     created_at: new Date()
                 };
 
                 await db.collection('bills').insertOne(bill);
+                bills_data.push(bill);
                 bills_created++;
             }
         }
@@ -708,9 +933,11 @@ app.post('/api/bills/generate-monthly', authenticateToken, requireAdmin, async (
         res.json({
             message: `Generated ${bills_created} monthly bills for ${current_month}`,
             month: current_month,
-            bills_created
+            bills_created,
+            bills: bills_data
         });
     } catch (error) {
+        console.error('Error generating monthly bills:', error);
         res.status(500).json({ detail: 'Internal server error' });
     }
 });
@@ -789,6 +1016,31 @@ app.use((err, req, res, next) => {
 // 404 handler (Express 5 compatible catch-all)
 app.use((req, res) => {
     res.status(404).json({ detail: 'Route not found' });
+});// Get Billing Rates and Information
+app.get('/api/billing/rates', (req, res) => {
+    res.json({
+        rates: BILLING_RATES,
+        service_tax_rate: SERVICE_TAX_RATE,
+        late_fee_per_day: LATE_FEE_PER_DAY,
+        pricing_structure: {
+            monthly: {
+                description: 'Fixed monthly parking pass',
+                rates: BILLING_RATES.monthly
+            },
+            daily: {
+                description: 'Daily parking pass (charged per day)',
+                rates: BILLING_RATES.daily
+            },
+            hourly: {
+                description: 'Hourly parking charge',
+                rates: BILLING_RATES.hourly
+            }
+        },
+        notes: {
+            service_tax: `${SERVICE_TAX_RATE * 100}% GST/Service Tax applied on base amount`,
+            late_fees: `₹${LATE_FEE_PER_DAY} charged per day for overdue bills`
+        }
+    });
 });
 
 // Start server

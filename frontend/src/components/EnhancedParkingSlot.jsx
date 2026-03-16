@@ -2,7 +2,7 @@ import React from 'react';
 import { Clock, MapPin } from 'lucide-react';
 import { getVehicleTypeConfig } from '../config/vehicleTypes';
 
-const EnhancedParkingSlot = ({ slot, onClick, isSelected }) => {
+const EnhancedParkingSlot = ({ slot, onClick, isSelected, readOnly = false }) => {
   const isOccupied = slot.status === 'occupied';
   const vehicleConfig = isOccupied ? getVehicleTypeConfig(slot.vehicle_type) : null;
   
@@ -33,12 +33,12 @@ const EnhancedParkingSlot = ({ slot, onClick, isSelected }) => {
     return (
       <div
         className={`
-          relative w-[100px] h-[100px] rounded-lg cursor-pointer
-          transition-all duration-200 transform hover:scale-105
+          relative w-[100px] h-[100px] rounded-lg ${!readOnly ? 'cursor-pointer' : 'cursor-default'}
+          transition-all duration-200 transform ${!readOnly ? 'hover:scale-105' : ''}
           border-2 border-gray-300 shadow-lg overflow-hidden
           ${isSelected ? 'ring-4 ring-blue-400' : ''}
         `}
-        onClick={() => onClick(slot)}
+        onClick={() => !readOnly && onClick(slot)}
       >
         {/* Vehicle Image Background */}
         <div className="absolute inset-0 bg-gradient-to-br from-gray-100 to-gray-200">
@@ -97,19 +97,20 @@ const EnhancedParkingSlot = ({ slot, onClick, isSelected }) => {
   return (
     <button
       type="button"
-      onClick={() => onClick(slot)}
+      onClick={() => !readOnly && onClick(slot)}
+      disabled={readOnly}
       className={`
         w-[100px] h-[100px] rounded-lg
         flex items-center justify-center
         text-base font-bold
-        cursor-pointer
+        ${readOnly ? 'cursor-default' : 'cursor-pointer'}
         transition-all duration-200
-        transform hover:scale-105
+        transform ${!readOnly ? 'hover:scale-105' : ''}
         border-2 border-dashed border-gray-300
-        bg-gray-50 hover:bg-gray-100
-        text-gray-600 hover:text-gray-800
+        bg-gray-50 ${!readOnly ? 'hover:bg-gray-100' : ''}
+        text-gray-600 ${!readOnly ? 'hover:text-gray-800' : ''}
         shadow-sm
-        ${isSelected ? 'ring-4 ring-green-400 bg-green-50' : ''}
+        ${isSelected && !readOnly ? 'ring-4 ring-green-400 bg-green-50' : ''}
       `}
       aria-label={`Parking slot ${slot.slot_number} - Available`}
     >
