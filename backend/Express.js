@@ -434,9 +434,14 @@ app.get('/api/residents/:resident_id', authenticateToken, async (req, res) => {
 });
 
 // Vehicle Management Routes
-app.post('/api/vehicles', authenticateToken, requireAdmin, async (req, res) => {
+app.post('/api/vehicles', authenticateToken, async (req, res) => {
     try {
         const { vehicle_number, vehicle_name, model, resident_id, vehicle_type, license_plate } = req.body; 
+
+        // Permit if user is admin OR if resident is creating for themselves
+        if (req.user.user_type !== 'admin' && req.user.resident_id !== resident_id) {
+            return res.status(403).json({ detail: 'Access denied: You can only create vehicles for yourself.' });
+        }
 
         // Verify resident exists
         const resident = await db.collection('residents').findOne({ resident_id });
@@ -495,7 +500,12 @@ app.get('/api/parking-slots', authenticateToken, async (req, res) => {
     }
 });
 
-app.post('/api/parking-slots/assign', authenticateToken, requireAdmin, async (req, res) => {
+app.post('/api/parking-slots/assign', authenticateToken, async (req, res) => {
+    // Allow admin OR resident
+    if (req.user.user_type !== 'admin' && req.user.user_type !== 'resident') {
+        return res.status(403).json({ detail: 'Access denied' });
+    }
+
     try {
         const { slot_number, vehicle_id, parking_type = 'monthly' } = req.body;
 
@@ -512,6 +522,11 @@ app.post('/api/parking-slots/assign', authenticateToken, requireAdmin, async (re
         const vehicle = await db.collection('vehicles').findOne({ id: vehicle_id });
         if (!vehicle) {
             return res.status(404).json({ detail: 'Vehicle not found' });
+        }
+
+        // Permit if user is admin OR if resident is assigning their own vehicle
+        if (req.user.user_type !== 'admin' && vehicle.resident_id !== req.user.resident_id) {
+            return res.status(403).json({ detail: 'Access denied: You can only assign your own vehicles.' });
         }
 
         // Check if vehicle is already assigned to another slot (prevent duplicate allocation)

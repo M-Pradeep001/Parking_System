@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from './ui/dialog';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -14,6 +14,10 @@ const EnhancedVehicleAssignmentDialog = ({
   residents, 
   onSubmit 
 }) => {
+  // If only one resident is passed, auto-fill and lock the resident selection
+  const isSingleResident = residents && residents.length === 1;
+  const autoResidentId = isSingleResident ? residents[0]?.resident_id : '';
+
   const [formData, setFormData] = useState({
     vehicle_id: '',
     parking_type: 'monthly',
@@ -21,24 +25,54 @@ const EnhancedVehicleAssignmentDialog = ({
     license_plate: '',
     vehicle_name: '',
     model: '',
-    resident_id: ''
+    resident_id: autoResidentId
   });
   const [isNewVehicle, setIsNewVehicle] = useState(false);
 
   const vehicleTypeOptions = getVehicleTypeOptions();
 
+  // Reset form when dialog opens
+  useEffect(() => {
+    if (isOpen) {
+      setFormData({
+        vehicle_id: '',
+        parking_type: 'monthly',
+        vehicle_type: 'car',
+        license_plate: '',
+        vehicle_name: '',
+        model: '',
+        resident_id: autoResidentId
+      });
+      setIsNewVehicle(false);
+    }
+  }, [isOpen, autoResidentId]);
+
   const handleSubmit = (e) => {
     e.preventDefault();
     
+    if (typeof onSubmit !== 'function') {
+      console.error('onSubmit is not a function — check parent component');
+      return;
+    }
+
     if (isNewVehicle) {
-      // Create new vehicle and assign slot
+      // Validate required new vehicle fields
+      if (!formData.license_plate || !formData.vehicle_name || !formData.model) {
+        alert('Please fill in all vehicle fields.');
+        return;
+      }
+      const residentId = formData.resident_id || autoResidentId;
+      if (!residentId) {
+        alert('Please select a resident.');
+        return;
+      }
       onSubmit({
         slot_number: slot.slot_number,
         vehicle_data: {
           vehicle_number: formData.license_plate,
           vehicle_name: formData.vehicle_name,
           model: formData.model,
-          resident_id: formData.resident_id,
+          resident_id: residentId,
           vehicle_type: formData.vehicle_type,
           license_plate: formData.license_plate
         },
@@ -46,6 +80,10 @@ const EnhancedVehicleAssignmentDialog = ({
         is_new_vehicle: true
       });
     } else {
+      if (!formData.vehicle_id) {
+        alert('Please select a vehicle.');
+        return;
+      }
       // Assign existing vehicle
       onSubmit({
         slot_number: slot.slot_number,
@@ -68,7 +106,7 @@ const EnhancedVehicleAssignmentDialog = ({
       license_plate: '',
       vehicle_name: '',
       model: '',
-      resident_id: ''
+      resident_id: autoResidentId
     });
     setIsNewVehicle(false);
   };
@@ -119,13 +157,12 @@ const EnhancedVehicleAssignmentDialog = ({
                 <Select 
                   value={formData.vehicle_id} 
                   onValueChange={(value) => handleInputChange('vehicle_id', value)}
-                  required
                 >
                   <SelectTrigger>
                     <SelectValue placeholder="Choose vehicle" />
                   </SelectTrigger>
                   <SelectContent>
-                    {vehicles.map((vehicle) => (
+                    {(vehicles || []).map((vehicle) => (
                       <SelectItem key={vehicle.id} value={vehicle.id}>
                         <div className="flex items-center gap-2">
                           <span>{vehicle.license_plate || vehicle.vehicle_number}</span>
@@ -146,7 +183,6 @@ const EnhancedVehicleAssignmentDialog = ({
                 <Select 
                   value={formData.vehicle_type} 
                   onValueChange={(value) => handleInputChange('vehicle_type', value)}
-                  required
                 >
                   <SelectTrigger>
                     <SelectValue />
@@ -194,25 +230,34 @@ const EnhancedVehicleAssignmentDialog = ({
                 />
               </div>
 
-              <div>
-                <Label>Resident</Label>
-                <Select 
-                  value={formData.resident_id} 
-                  onValueChange={(value) => handleInputChange('resident_id', value)}
-                  required
-                >
-                  <SelectTrigger>
-                    <SelectValue placeholder="Select resident" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {residents.map((resident) => (
-                      <SelectItem key={resident.resident_id} value={resident.resident_id}>
-                        {resident.name} ({resident.resident_id})
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+              {/* Only show resident selector if multiple residents (admin mode) */}
+              {!isSingleResident && (
+                <div>
+                  <Label>Resident</Label>
+                  <Select 
+                    value={formData.resident_id} 
+                    onValueChange={(value) => handleInputChange('resident_id', value)}
+                    required
+                  >
+                    <SelectTrigger>
+                      <SelectValue placeholder="Select resident" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {(residents || []).map((resident) => (
+                        <SelectItem key={resident.resident_id} value={resident.resident_id}>
+                          {resident.name} ({resident.resident_id})
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+              {isSingleResident && (
+                <div>
+                  <Label>Resident</Label>
+                  <Input value={`${residents[0]?.name} (${residents[0]?.resident_id})`} disabled className="bg-gray-50" />
+                </div>
+              )}
             </div>
           )}
 
@@ -221,7 +266,6 @@ const EnhancedVehicleAssignmentDialog = ({
             <Select 
               value={formData.parking_type} 
               onValueChange={(value) => handleInputChange('parking_type', value)}
-              defaultValue="monthly"
             >
               <SelectTrigger>
                 <SelectValue />
